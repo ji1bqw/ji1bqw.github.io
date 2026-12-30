@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Using a Remote GPSD Server from VarAC on Linux</title>
+<style>
+:root { color-scheme: light dark; }
+body {
+  max-width: 920px; margin: 2.5rem auto; padding: 0 1.25rem;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.65;
+}
+h1, h2, h3 { line-height: 1.25; margin-top: 1.8em; }
+h1 { margin-top: 0; }
+table { border-collapse: collapse; width: 100%; margin: 1.2em 0; }
+th, td { border: 1px solid #8888; padding: .55em .7em; text-align: left; }
+th { background: #8882; }
+pre { overflow-x: auto; padding: 1em; border-radius: 6px; background: #8882; }
+pre code { background: none; padding: 0; }
+code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+p code, li code, td code { padding: .12em .3em; border-radius: 3px; background: #8883; }
+blockquote { border-left: 3px solid #8888; margin-left: 0; padding-left: 1em; }
+</style>
+</head>
+<body>
+<h1>Using a Remote GPSD Server from VarAC on Linux</h1>
+<h2>1. Overview</h2>
+<p>Starting with Linux-native VarAC 17.1.17, local GPSD support is available. However, I already have a GPS/PPS-based local NTP server on a separate PC in my shack, so I wanted to use it as a GPS information source for VarAC without having an extra local GPS receiver. This document describes how to set up the VarAC Linux PC to use GPS information from another PC.</p>
+<p>Since the GPSD configuration in VarAC does not provide a field for specifying a remote host, SSH local port forwarding is used to make the remote GPSD service accessible through localhost on the VarAC client.</p>
+<h3>System Architecture</h3>
+<table><thead><tr><th>Component</th><th>Description</th></tr></thead><tbody>
+<tr><td>GPS server</td><td>Linux PC running GPSD with a GPS receiver attached.<br> (In my case, Raspberry Pi 4B)</td></tr>
+<tr><td>GPSD TCP port</td><td>2947</td></tr>
+<tr><td>VarAC</td><td>Linux-native VarAC 17.1.17 <br>(In my case, running on Linux Mint 22.3 Cinnamon)</td></tr>
+<tr><td>SSH tunnel</td><td>SSH local port forwarding</td></tr>
+<tr><td>Local GPSD endpoint</td><td>127.0.0.1:2947</td></tr>
+</tbody></table>
+<p>The connection path is:</p>
+<p>GPS receiver → GPSD on the GPS server   → SSH tunnel   → localhost:2947 on the VarAC client   → VarAC</p>
+<h3>Prerequisite</h3>
+<ul>
+<li>SSH client software is installed on the VarAC client.</li>
+<li>SSH server is enabled and running on the GPS server.</li>
+<li>SSH public-key authentication is configured so that the VarAC client can connect to the GPS server without interactive password input.</li>
+<li>The GPS server's SSH host key has been verified and added to the VarAC client's known_hosts file.</li>
+<li>The VarAC client can reach the GPS server over the local network.</li>
+</ul>
+<p>In the examples below, <code>192.0.2.10</code> and <code>gpsuser</code> are used for a documentation purpose only. Replace them with the actual IP address and user ID of your GPS server.</p>
+<h2>2. Verify GPSD on the GPS Server</h2>
+<p>First, verify that GPSD is running and accepting remote TCP connections.</p>
+<pre><code>systemctl status gpsd
+systemctl status gpsd.socket
+ps aux | grep &#x27;[g]psd&#x27;
+sudo ss -lntp | grep 2947</code></pre>
+<p>The GPSD daemon must allow remote clients. The <code>-G</code> option enables remote TCP connections, while <code>-n</code> makes GPSD read data from the GPS receiver without waiting for a client connection.</p>
+<p>An example GPSD command line is:</p>
+<pre><code>/usr/sbin/gpsd -Gn -F /var/run/gpsd.sock -s 115200 /dev/serial0</code></pre>
+<p>The relevant options and devices are:</p>
+<ul>
+<li><code>-G</code>: Allow remote TCP connections.</li>
+<li><code>-n</code>: Start reading GPS data immediately.</li>
+<li><code>/dev/serial0</code>: GPS receiver. Replace <code>/dev/serial0</code> with the actual device path of your GPS receiver.</li>
+<li>Adjust the baud rate (115200) according to your GPS receiver's configuration.</li>
+</ul>
+<p>GPSD listens on TCP port 2947.</p>
+<p>Check the listening address:</p>
+<pre><code>sudo ss -lntp | grep 2947</code></pre>
+<p>For remote access over IPv4, GPSD should listen on an externally accessible interface, for example:</p>
+<pre><code>0.0.0.0:2947</code></pre>
+<h2>3. Test the Remote GPSD Connection</h2>
+<p>From the VarAC client, install the GPSD client utilities if necessary:</p>
+<pre><code>sudo apt install gpsd-clients</code></pre>
+<p>Then connect directly to the GPS server:</p>
+<pre><code>gpspipe -w 192.0.2.10:2947</code></pre>
+<p>If the connection is successful, GPSD data will be displayed in JSON format.</p>
+<p>The following message types are particularly relevant:</p>
+<table><thead><tr><th>Message</th><th>Description</th></tr></thead><tbody>
+<tr><td>VERSION</td><td>GPSD version information</td></tr>
+<tr><td>DEVICES</td><td>Connected GPS devices</td></tr>
+<tr><td>TPV</td><td>Position, time, altitude, and related information</td></tr>
+<tr><td>SKY</td><td>Satellite information</td></tr>
+</tbody></table>
+<p>A successful 3D fix is indicated by:</p>
+<pre><code>{&quot;class&quot;:&quot;TPV&quot;,&quot;mode&quot;:3,&quot;lat&quot;:...,&quot;lon&quot;:...}</code></pre>
+<p>The value <code>mode: 3</code> indicates a 3D position fix.</p>
+<p>Press <code>Ctrl+C</code> to terminate the test.</p>
+<h2>4. Disable the Local GPSD Socket on the VarAC Client</h2>
+<p>The VarAC client may also have GPSD installed. Even if no GPS receiver is connected, its systemd socket can occupy local TCP port 2947.</p>
+<p>Check the current status:</p>
+<pre><code>sudo ss -lntp | grep &#x27;:2947&#x27;
+systemctl status gpsd
+systemctl status gpsd.socket</code></pre>
+<p>If <code>gpsd.socket</code> is active, stop and disable it to release the local port for SSH forwarding:</p>
+<pre><code>sudo systemctl disable --now gpsd.socket
+sudo systemctl disable gpsd.service</code></pre>
+<p>Verify the result:</p>
+<pre><code>systemctl is-enabled gpsd.socket
+systemctl is-active gpsd.socket
+systemctl is-enabled gpsd.service</code></pre>
+<p>Expected output:</p>
+<pre><code>disabled
+inactive
+disabled</code></pre>
+<p>The local TCP port 2947 is now available for the SSH tunnel.</p>
+<h2>5. Verify SSH Public-Key Authentication</h2>
+<p>The SSH tunnel must be established without interactive password input so that systemd can start it automatically.</p>
+<pre><code>ssh gpsuser@192.0.2.10 true</code></pre>
+<p>Test SSH public-key authentication from the VarAC client:</p>
+<pre><code>ssh -o BatchMode=yes -o ConnectTimeout=5 gpsuser@192.0.2.10 true</code></pre>
+<p>If the command returns to the shell without displaying anything, authentication has succeeded.</p>
+<p>If the command fails or displays an error message, check your SSH connection and public-key authentication settings. Make sure that the prerequisites described above have been met before proceeding.</p>
+<h2>6. Test SSH Local Port Forwarding</h2>
+<p>Create an SSH tunnel from the VarAC client:</p>
+<pre><code>ssh -N -L 127.0.0.1:2947:127.0.0.1:2947 gpsuser@192.0.2.10</code></pre>
+<p>The <code>-L</code> option has the following syntax:</p>
+<pre><code>-L [local_bind_address:]local_port:destination_host:destination_port</code></pre>
+<p>In this configuration:</p>
+<table><thead><tr><th>Parameter</th><th>Meaning</th></tr></thead><tbody>
+<tr><td>First <code>127.0.0.1</code></td><td>Listening address on the VarAC client</td></tr>
+<tr><td>First <code>2947</code></td><td>Local TCP port on the VarAC client</td></tr>
+<tr><td>Second <code>127.0.0.1</code></td><td>Destination address as seen from the GPS server</td></tr>
+<tr><td>Second <code>2947</code></td><td>GPSD TCP port on the GPS server</td></tr>
+</tbody></table>
+<p>The actual data exchange works as follows:</p>
+<ol>
+<li>VarAC connects to <code>127.0.0.1:2947</code> on the local computer.</li>
+<li>SSH forwards the connection to the GPS server.</li>
+<li>The SSH server connects to <code>127.0.0.1:2947</code> on the GPS server.</li>
+<li>GPSD responds with GPS data.</li>
+<li>The response is returned through the encrypted SSH tunnel to the VarAC client.</li>
+</ol>
+<p>Thus, the SSH forwarding endpoint is specified from the client to the server, while GPS data is returned from the GPS server to the VarAC client.</p>
+<p>In another terminal on the VarAC client, verify the tunnel:</p>
+<pre><code>gpspipe -w localhost:2947</code></pre>
+<p>If GPSD data is displayed, the tunnel is working.</p>
+<p>Press <code>Ctrl+C</code> to terminate the test.</p>
+<h2>7. Create a systemd User Service for Automatic SSH Tunneling</h2>
+<p>To establish the SSH tunnel automatically at startup and automatically restart the SSH connection if it terminates, create a systemd user service.</p>
+<p>Create the service directory:</p>
+<pre><code>mkdir -p ~/.config/systemd/user</code></pre>
+<p>Create the service file:</p>
+<pre><code>vi ~/.config/systemd/user/gpsd-tunnel.service</code></pre>
+<p>Add the following configuration:</p>
+<pre><code>[Unit]
+Description=SSH tunnel to remote GPSD server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N \
+    -o BatchMode=yes \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -L 127.0.0.1:2947:127.0.0.1:2947 \
+    gpsuser@192.0.2.10
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target</code></pre>
+<p>The important SSH options are:</p>
+<table><thead><tr><th>Option</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>BatchMode=yes</code></td><td>Disables interactive authentication prompts</td></tr>
+<tr><td><code>ExitOnForwardFailure=yes</code></td><td>Exits if the requested port forwarding cannot be established</td></tr>
+<tr><td><code>ServerAliveInterval=30</code></td><td>Sends an SSH keepalive message every 30 seconds</td></tr>
+<tr><td><code>ServerAliveCountMax=3</code></td><td>Terminates the connection after three unanswered keepalive messages</td></tr>
+<tr><td><code>-L</code></td><td>Establishes local port forwarding</td></tr>
+</tbody></table>
+<p>The systemd restart settings are:</p>
+<table><thead><tr><th>Setting</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>Restart=always</code></td><td>Automatically restarts the SSH process whenever it terminates.</td></tr>
+<tr><td><code>RestartSec=10</code></td><td>Waits 10 seconds before attempting to restart the SSH process.</td></tr>
+</tbody></table>
+<p>The forwarding option:</p>
+<pre><code>-L 127.0.0.1:2947:127.0.0.1:2947</code></pre>
+<p>makes the GPSD service on the remote GPS server accessible through the local loopback interface of the VarAC client.</p>
+<p>Binding to <code>127.0.0.1</code> ensures that the forwarded GPSD port is not exposed on the client&#x27;s external network interfaces.</p>
+<h3>Enable and Start the Service</h3>
+<p>Reload the systemd user manager and enable the service:</p>
+<pre><code>systemctl --user daemon-reload
+systemctl --user enable --now gpsd-tunnel.service</code></pre>
+<p>Check its status:</p>
+<pre><code>systemctl --user status gpsd-tunnel.service</code></pre>
+<p>The expected state is:</p>
+<pre><code>Active: active (running)</code></pre>
+<p>Test the GPSD connection again:</p>
+<pre><code>gpspipe -w localhost:2947</code></pre>
+<p>GPS data should now be available through the automatically managed SSH tunnel.</p>
+<h2>8. Enable the User Service to Start Before Login</h2>
+<p>By default, a systemd user manager normally runs while the user has an active login session.</p>
+<p>To make the SSH tunnel start at system boot, even before the user logs in, enable lingering:</p>
+<pre><code>sudo loginctl enable-linger varacuser</code></pre>
+<p>Verify the setting:</p>
+<pre><code>loginctl show-user varacuser -p Linger</code></pre>
+<p>Expected output:</p>
+<pre><code>Linger=yes</code></pre>
+<p>With lingering enabled:</p>
+<ul>
+<li>The user&#x27;s systemd manager starts at system boot.</li>
+<li>User services can run without an active login session.</li>
+<li>User services continue running after the user logs out.</li>
+<li>Services are stopped during system shutdown.</li>
+</ul>
+<p>This setting applies to the user&#x27;s systemd services in general, not just the GPSD tunnel.</p>
+<h2>9. Verify Automatic Startup After Reboot</h2>
+<p>Reboot the VarAC client:</p>
+<pre><code>sudo reboot</code></pre>
+<p>After reboot, check the service:</p>
+<pre><code>systemctl --user status gpsd-tunnel.service</code></pre>
+<p>The service should be active:</p>
+<pre><code>Active: active (running)</code></pre>
+<p>Verify that GPSD data is available:</p>
+<pre><code>gpspipe -w localhost:2947</code></pre>
+<p>Finally, start VarAC and confirm that the GPS position display updates correctly.</p>
+<h2>10. Configure GPSD in VarAC</h2>
+<p>Open the GPS settings in VarAC and configure the following options:</p>
+<table><thead><tr><th>Setting</th><th>Value</th></tr></thead><tbody>
+<tr><td>Enable GPS reading</td><td>Enabled</td></tr>
+<tr><td>Port</td><td><code>gpsd</code></td></tr>
+</tbody></table>
+<p>Select <code>gpsd</code> as the port.</p>
+<p>Serial-port parameters such as baud rate and parity are not used when connecting through GPSD.</p>
+<p>Save the settings and verify that VarAC displays and updates the GPS coordinates correctly.</p>
+<h2>Conclusion</h2>
+<p>A GPS receiver connected to a separate Linux PC can be shared with a Linux-native VarAC client over the local network.</p>
+<p>The solution uses GPSD on the GPS server and SSH local port forwarding on the VarAC client. A systemd user service maintains the SSH tunnel and automatically restarts the SSH process if it terminates.</p>
+<p>This approach provides the following advantages:</p>
+<ul>
+<li>No GPS receiver is required on the computer running VarAC.</li>
+<li>The existing GPS infrastructure can be shared with other systems.</li>
+<li>GPS data is transferred through an encrypted SSH connection.</li>
+<li>The tunnel starts automatically at system boot.</li>
+<li>The SSH process is automatically restarted if it terminates.</li>
+</ul>
+</body>
+</html>
